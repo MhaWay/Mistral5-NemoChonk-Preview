@@ -1,5 +1,6 @@
 """Run from the installed hybrid environment on GB10. No checkpoint needed."""
 import torch as t
+import vllm._C_stable_libtorch  # CUDA extension, requires GPU runtime
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import write_fp8_rows, FP8_ROW_BYTES
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_triton import triton_sparse_mqa_fp8_gather_bf16 as gather, triton_sparse_mqa_fp8_fwd as attention
 
