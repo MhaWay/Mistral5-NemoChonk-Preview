@@ -112,6 +112,7 @@ git archive HEAD | DOCKER_BUILDKIT=1 docker build --platform linux/arm64 --progr
 echo "Image ready, waiting for HF"
 wait "$dl" || { tail -40 "$root/download.log"; exit 1; }
 gpu=(--gpus all --env-file gb10/profile.env --shm-size=4g)
+docker run --rm "${gpu[@]}" -v "$cache/nano:/model:ro" --entrypoint python "$tag" -c 'from vllm.models.mistral.mistral_large5.nvidia.fp8_scales import _read_tensor_names; names=_read_tensor_names("/model"); assert names, "Empty checkpoint"; print("Local checkpoint headers OK:",len(names),"tensors")'
 docker run --rm "${gpu[@]}" -v "$PWD/gb10:/checks:ro" --entrypoint python "$tag" /checks/check_gpu.py
 check_old
 cid=
