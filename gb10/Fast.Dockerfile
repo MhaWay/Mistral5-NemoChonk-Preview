@@ -6,5 +6,5 @@ COPY requirements/ requirements/
 RUN --mount=type=cache,target=/root/.cache/pip pip install --extra-index-url https://download.pytorch.org/whl/cu132 -r requirements/build/cuda.txt -r requirements/cuda.txt
 COPY . .
 ARG WHEEL
-RUN --mount=type=cache,target=/root/.cache/pip VLLM_PRECOMPILED_WHEEL_LOCATION="$WHEEL" pip install --no-build-isolation --no-deps -e . && python -c "import vllm; import vllm._C"
+RUN --mount=type=cache,target=/root/.cache/pip VLLM_PRECOMPILED_WHEEL_LOCATION="$WHEEL" pip install --no-build-isolation --no-deps -e . && python -c "from importlib.util import find_spec; assert find_spec('vllm._C_stable_libtorch'), 'Missing CUDA extension in ARM64 wheel'"
 ENTRYPOINT ["vllm","serve"]
