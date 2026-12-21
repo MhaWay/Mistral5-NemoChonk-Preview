@@ -11,7 +11,33 @@ mkdir -p "$root"
  ln -sfn "$log" "$root/latest.log"
  exec > >(tee -a "$log") 2>&1
 }
-qwen=qwen4-35b
+qwen=${QWEN_CONTAINER:-}
+if [[ -z "$qwen" ]]; then
+ qwen=$(python3 - <<'PY'
+import json, subprocess, re, sys
+def docker(*args):
+    return subprocess.check_output(["docker",*args],text=True)
+ids=docker("ps","-q").split()
+matches=[]
+for cid in ids:
+    c=json.loads(docker("inspect",cid))[0]
+    name=c["Name"].lstrip("/")
+    cfg=c["Config"]
+    desc=" ".join([name,cfg["Image"],*(c.get("Args") or [])]).lower()
+    ports=c["NetworkSettings"]["Ports"] or {}
+    mapped=any(b["HostPort"]=="8000" for k,v in ports.items() if k.endswith("/tcp") for b in v or [])
+    host=c["HostConfig"]["NetworkMode"]=="host" and bool(re.search(r"--port[= ]+8000\b",desc))
+    if (mapped or host) and "qwen" in desc and not re.search(r"asr|tts|embedding|reranker",desc):
+        matches.append(name)
+if len(matches)!=1:
+    print("Cannot identify one Qwen on port 8000. Set QWEN_CONTAINER explicitly.",file=sys.stderr)
+    print(docker("ps","--format","{{.Names}}  {{.Image}}  {{.Ports}}"),file=sys.stderr)
+    sys.exit(1)
+print(matches[0])
+PY
+ )
+fi
+echo "Qwen container: $qwen"
 old=$(docker inspect -f '{{.Id}}' "$qwen")
 check_old(){
  [[ $(docker inspect -f '{{.State.Running}} {{.HostConfig.AutoRemove}} {{.Id}}' "$qwen") == "true false $old" ]] || { echo "Qwen not safely restartable"; exit 1; }
