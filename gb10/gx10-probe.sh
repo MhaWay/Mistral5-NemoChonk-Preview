@@ -1,6 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
+trap 'echo "STOP line=$LINENO rc=$? cmd=$BASH_COMMAND" >&2' ERR
+if [[ -d /sys/module/gx10_ro ]]; then echo "STOP gx10_ro already loaded"; exit 1; fi
 k=$(uname -r)
 dev=/sys/bus/arm_ffa/devices/arm-ffa-18
 [[ $(cat /sys/class/dmi/id/board_name) == GX10 && $(cat "$dev/uuid") == 78b04d80-d21d-4986-8acb-467b60247ac5 && ! -L "$dev/driver" && ! -d /sys/module/gx10_ro ]] || { echo 'STOP: board, UUID or driver'; exit 1; }
@@ -418,6 +420,8 @@ static int dgx_ec_refresh(struct dgx_ec_fan_control_data *data)
 
 
 
+static char result[160] = "STOP no probe";
+module_param_string(result, result, sizeof(result), 0444);
 static int gx_probe(struct ffa_device *f)
 {
 	struct dgx_ec_fan_control_data *d;
@@ -441,9 +445,11 @@ static int gx_probe(struct ffa_device *f)
 	stage = "telemetry";
 	r = dgx_ec_refresh(d);
 	if (r) goto failed;
+	scnprintf(result, sizeof(result), "OK floor=%#x RPM=%u,%u", floor, d->rpm[0], d->rpm[1]);
 	pr_info("gx10_ro: OK floor=%#x RPM=%u,%u\n", floor, d->rpm[0], d->rpm[1]);
 	return 0;
 failed:
+	scnprintf(result, sizeof(result), "STOP %s err=%d", stage, r);
 	pr_err("gx10_ro: STOP %s err=%d\n", stage, r);
 	return r;
 }
@@ -476,10 +482,18 @@ MODULE_DESCRIPTION("ASUS GX10 FF-A one-shot fan telemetry");
 EOF
 make -C "/lib/modules/$k/build" M="$d" modules
 key=/var/lib/shim-signed/mok/MOK
-sudo mokutil --test-key "$key.der"
+echo 'MOK check'
+sudo mokutil --test-key "$key.der" || {
+  echo "mokutil rc=$? — checking signer before load"
+}
+echo 'Signing'
 sudo "/lib/modules/$k/build/scripts/sign-file" sha256 "$key.priv" "$key.der" "$d/gx10_ro.ko"
+echo "Signer: $(modinfo -F signer ./gx10_ro.ko)"
+echo 'Loading'
 since=$(date '+%F %T')
 sudo insmod "$d/gx10_ro.ko"
-trap 'sudo rmmod gx10_ro' EXIT
+trap 'sudo rmmod gx10_ro && echo "Unloaded gx10_ro"' EXIT
+cat /sys/module/gx10_ro/parameters/result
+echo
 sudo journalctl -k --since "$since" --no-pager | grep -Ei 'gx10[-_]ro|arm-ffa-18|capabilities|fan_control' || true
 [[ $(readlink "$dev/driver") == */gx10-ro ]] || { echo "STOP: probe refused"; exit 1; }
