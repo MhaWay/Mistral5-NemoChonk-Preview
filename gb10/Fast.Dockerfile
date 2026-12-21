@@ -10,4 +10,12 @@ RUN --mount=type=cache,target=/root/.cache/pip VLLM_PRECOMPILED_WHEEL_LOCATION="
 RUN set -eu; command -v ninja; compiler="$(find /opt/venv -name nvcc -type f -print -quit)"; \
     if [ -n "$compiler" ]; then ln -s "$(dirname "$(dirname "$compiler")")" /opt/nano-cuda; else ln -s /usr/local/cuda /opt/nano-cuda; fi
 ENV PATH=/opt/nano-cuda/bin:$PATH
+# Pip CUDA 13 uses lib/ while FlashInfer links against lib64/.
+ENV LIBRARY_PATH=/opt/nano-link
+RUN set -eu; mkdir -p "$LIBRARY_PATH"; \
+    runtime="$(find -L /opt/nano-cuda /usr/local/cuda /opt/venv -name 'libcudart.so.13*' -type f -print -quit)"; \
+    test -n "$runtime"; echo "CUDA runtime: $runtime"; \
+    ln -s "$runtime" "$LIBRARY_PATH/libcudart.so"; \
+    echo 'extern "C" int cudaRuntimeGetVersion(int*); int main(){int v;return cudaRuntimeGetVersion(&v);}' | c++ -x c++ - -lcudart -o /tmp/check-cudart; \
+    rm /tmp/check-cudart
 ENTRYPOINT ["vllm","serve"]
