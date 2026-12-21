@@ -23,8 +23,18 @@ for sig in (signal.SIGTERM,signal.SIGINT):
     signal.signal(sig,lambda *args: stop.set())
 thermal=Path('/sys/class/thermal')
 def locate(pattern,name):
-    matches=[p for p in thermal.glob(pattern) if (p/'type').read_text().strip()==name]
-    if len(matches)!=1: raise RuntimeError((name,matches))
+    matches=[]
+    seen={}
+    for p in thermal.glob(pattern):
+        labels=[]
+        for attr in ('type','device/path','device/firmware_node/path','label'):
+            try: value=(p/attr).read_text().strip()
+            except OSError: continue
+            labels.append(value.rsplit('.',1)[-1].lstrip(chr(92)))
+        seen[p.name]=labels
+        if name in labels: matches.append(p)
+    if len(matches)!=1: raise RuntimeError((name,seen))
+    print(name,matches[0],flush=True)
     return matches[0]
 steps=[(50,1,2700),(60,3,4500),(70,4,5400),(80,6,7200),(88,8,9000)]
 def choose(temp,old):
@@ -89,4 +99,4 @@ sudo systemctl daemon-reload
 sudo systemctl start "$unit" || { sudo journalctl -u "$unit" -n20 --no-pager; exit 1; }
 sudo systemctl is-active "$unit"
 sudo systemctl enable "$unit"
-sudo journalctl -u "$unit" -n8 --no-pager
+sudo journalctl -u "$unit" -n12 --no-pager
