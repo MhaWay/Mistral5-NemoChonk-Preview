@@ -4,7 +4,7 @@
 
 Provides Triton sparse MQA kernels for both SM90 and SM100 GPUs:
 - `triton_sparse_mqa_fwd`: BF16 `[K (256) | V (256)]` rows.
-- `triton_sparse_mqa_fp8_fwd`: 528-byte `fp8_ds_mla` rows
+- `triton_sparse_mqa_fp8_fwd`: 288-byte `fp8_ds_mla` rows
   `[K e4m3 (256) | V e4m3 (256) | 4 fp32 power-of-two scales]`.
 - `triton_sparse_mqa_fp8_gather_bf16`: exact dequantization of selected FP8
   rows into a BF16 `[K | V]` prefill workspace.
@@ -121,6 +121,16 @@ def _compute_bf16_tile(
 
 
 @triton.jit
+def _hybrid_read(ptr, row, col, valid):
+    packed = tl.load(ptr + row + col // 2, mask=valid, other=0).to(tl.int32)
+    raw = tl.load(ptr + row + 256 + col // 16, mask=valid, other=0)
+    scale = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    code = (packed >> ((col & 1) * 4)) & 15
+    m = code & 7
+    value = tl.where(m < 5, m * 0.5, tl.where(m == 5, 3.0, tl.where(m == 6, 4.0, 6.0)))
+    return tl.where(code >= 8, -value, value) * scale
+
+@triton.jit
 def _compute_fp8_tile(
     q_ptr: tl.tensor,
     kv_fp8_ptr: tl.tensor,
@@ -141,13 +151,7 @@ def _compute_fp8_tile(
     BLOCK_N: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
 ) -> tuple[tl.tensor, tl.tensor, tl.tensor, tl.tensor]:
-    """Direct FP8 `fp8_ds_mla` sparse MQA loop.
-
-    Each 528-byte row holds `[K0(128) | K1(128) | V0(128) | V1(128) | 4 fp32
-    power-of-two scales]`. Factoring each 128-element group's scalar scale out
-    of the dot product avoids per-element dequantization of K and V tiles while
-    preserving exact power-of-two scaling.
-    """
+    """Unpack E2M1 and E4M3 scales directly in the attention tile."""
     offs_g = tl.arange(0, GROUP_SIZE)
     q_base = q_ptr + cur_q * stride_q_token + cur_head[:, None] * stride_q_head
     q0 = tl.load(q_base + offs_g[None, :], mask=mask_h[:, None], other=0.0)
@@ -168,49 +172,19 @@ def _compute_fp8_tile(
         mask_kv = mask_n & (indices >= 0) & (indices < seq_kv)
         row_offs = indices.to(tl.int64) * stride_kv_token
 
-        scale_base = kv_u8_ptr + row_offs + 4 * GROUP_SIZE
-        sk0 = tl.load(
-            scale_base.to(tl.pointer_type(tl.float32)), mask=mask_kv, other=0.0
-        )
-        sk1 = tl.load(
-            (scale_base + 4).to(tl.pointer_type(tl.float32)), mask=mask_kv, other=0.0
-        )
-        sv0 = tl.load(
-            (scale_base + 8).to(tl.pointer_type(tl.float32)), mask=mask_kv, other=0.0
-        )
-        sv1 = tl.load(
-            (scale_base + 12).to(tl.pointer_type(tl.float32)), mask=mask_kv, other=0.0
-        )
-
-        k0 = tl.load(
-            kv_fp8_ptr + row_offs[None, :] + offs_g[:, None],
-            mask=mask_kv[None, :],
-            other=0.0,
-        ).to(q0.dtype)
-        k1 = tl.load(
-            kv_fp8_ptr + row_offs[None, :] + (GROUP_SIZE + offs_g)[:, None],
-            mask=mask_kv[None, :],
-            other=0.0,
-        ).to(q0.dtype)
-        qk = (tl.dot(q0, k0) * sk0[None, :] + tl.dot(q1, k1) * sk1[None, :]) * (
-            sm_scale_log2
-        )
+        row = row_offs[:, None]
+        g = offs_g[None, :]
+        ok = mask_kv[:, None]
+        k0 = _hybrid_read(kv_u8_ptr, row, g, ok).to(q0.dtype)
+        k1 = _hybrid_read(kv_u8_ptr, row, g + GROUP_SIZE, ok).to(q0.dtype)
+        qk = (tl.dot(q0, tl.trans(k0)) + tl.dot(q1, tl.trans(k1))) * sm_scale_log2
         p, re_scale, e_max, e_sum = _online_softmax_update(
             qk, mask_h, mask_kv, e_max, e_sum
         )
-
-        v0 = tl.load(
-            kv_fp8_ptr + row_offs[:, None] + (2 * GROUP_SIZE + offs_g)[None, :],
-            mask=mask_kv[:, None],
-            other=0.0,
-        ).to(q0.dtype)
-        v1 = tl.load(
-            kv_fp8_ptr + row_offs[:, None] + (3 * GROUP_SIZE + offs_g)[None, :],
-            mask=mask_kv[:, None],
-            other=0.0,
-        ).to(q0.dtype)
-        acc0 = acc0 * re_scale[:, None] + tl.dot((p * sv0[None, :]).to(q0.dtype), v0)
-        acc1 = acc1 * re_scale[:, None] + tl.dot((p * sv1[None, :]).to(q0.dtype), v1)
+        v0 = _hybrid_read(kv_u8_ptr, row, g + 2 * GROUP_SIZE, ok).to(q0.dtype)
+        v1 = _hybrid_read(kv_u8_ptr, row, g + 3 * GROUP_SIZE, ok).to(q0.dtype)
+        acc0 = acc0 * re_scale[:, None] + tl.dot(p.to(q0.dtype), v0)
+        acc1 = acc1 * re_scale[:, None] + tl.dot(p.to(q0.dtype), v1)
 
     return acc0, acc1, e_max, e_sum
 
@@ -694,22 +668,10 @@ def _gather_mqa_fp8_rows_kernel(
     src_off = idx.to(tl.int64) * kv_row_stride
     dst_base = out_ptr + row * out_row_stride
     cols = tl.arange(0, GROUP_SIZE)
-    scale_base = kv_u8_ptr + src_off + 4 * GROUP_SIZE
     for g in tl.static_range(4):
-        scale = tl.load(
-            (scale_base + g * 4).to(tl.pointer_type(tl.float32)),
-            mask=valid,
-            other=0.0,
-        )
-        vals = tl.load(
-            kv_fp8_ptr + src_off + g * GROUP_SIZE + cols,
-            mask=valid,
-            other=0.0,
-        ).to(tl.float32)
-        tl.store(
-            dst_base + g * GROUP_SIZE + cols,
-            (vals * scale).to(tl.bfloat16),
-        )
+        col = g * GROUP_SIZE + cols
+        vals = _hybrid_read(kv_u8_ptr, src_off, col, valid)
+        tl.store(dst_base + col, vals.to(tl.bfloat16))
 
 
 @functools.lru_cache(maxsize=256)
@@ -781,7 +743,7 @@ def _run_sparse_mqa(
         )
     if is_fp8:
         assert kv.dtype == torch.uint8 and kv.shape[2] == FP8_ROW_BYTES, (
-            f"Expected uint8 FP8 KV rows of {FP8_ROW_BYTES} bytes, got {kv.dtype} "
+            f"Expected uint8 hybrid KV rows of {FP8_ROW_BYTES} bytes, got {kv.dtype} "
             f"{tuple(kv.shape)}"
         )
         assert kv.data_ptr() % 4 == 0 and kv.stride(0) % 4 == 0, (
@@ -1019,7 +981,7 @@ def triton_sparse_mqa_fp8_fwd(
     out: torch.Tensor | None = None,
     num_splits: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Triton FP8 (`fp8_ds_mla`) sparse MQA attention (528-byte rows)."""
+    """Triton FP8 (`fp8_ds_mla`) sparse MQA attention (288-byte rows)."""
     return _run_sparse_mqa(
         q,
         kv,
@@ -1038,7 +1000,7 @@ def triton_sparse_mqa_fp8_gather_bf16(
     rows: torch.Tensor,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Dequantize selected 528-byte FP8 sparse MQA rows into BF16 `[K | V]`
+    """Dequantize selected 288-byte FP8 sparse MQA rows into BF16 `[K | V]`
     rows, writing zeros for row indices outside `[0, kv.shape[0])`."""
     assert kv.ndim == 3 and kv.shape[1] == 1 and kv.shape[2] == FP8_ROW_BYTES, (
         f"Expected kv shape (S_kv, 1, {FP8_ROW_BYTES}), got {tuple(kv.shape)}"

@@ -11,8 +11,8 @@ scores use the K half of each selected row, and the output is the
 softmax-weighted sum of the V halves.
 
 With `kv_cache_dtype="fp8_ds_mla"` (for checkpoints trained with an FP8 KV
-cache, `dsa.fp8_kv_cache`), a row is 528 bytes of FP8 K and V with their
-per-128 power-of-two scales (see `sparse_mqa_fp8_cache`). Decodes run the
+cache, `dsa.fp8_kv_cache`), a row is 288 bytes of E2M1 K and V with their
+per-16 E4M3 scales (see `sparse_mqa_fp8_cache`). Decodes run the
 Triton FP8 sparse MQA kernel, whose power-of-two scales keep its bf16
 matmuls exact. Prefills with enough queries for their context dequantize it
 once into a bf16 workspace and run the bf16 kernel on it: their queries share
@@ -489,12 +489,12 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         self.kernel = bf16_kernel
         self.fp8_kv_cache_scale_floor = 0.0
         if self.is_fp8:
-            if sm100_kernels is not None:
-                self.kernel = sm100_kernels[1]
-                self.dequantize_rows = sm100_kernels[2]
-            else:
-                self.kernel = triton_sparse_mqa_fp8_fwd
-                self.dequantize_rows = triton_sparse_mqa_fp8_gather_bf16
+            import os
+            if os.environ.get("NANO_HYBRID_KV") != "1":
+                raise RuntimeError("This experimental build requires NANO_HYBRID_KV=1")
+            self.kernel = triton_sparse_mqa_fp8_fwd
+            self.dequantize_rows = triton_sparse_mqa_fp8_gather_bf16
+            logger.info_once("NANO_HYBRID_KV=1 K/V=E2M1 scale=E4M3 group=16 row=288 backend=Triton")
             vllm_config = get_current_vllm_config()
             self.prefill_kernel = bf16_kernel
             workspace_rows = _prefill_workspace_rows(vllm_config)

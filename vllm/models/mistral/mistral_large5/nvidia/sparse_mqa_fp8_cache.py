@@ -1,11 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Writer of the FP8 sparse MQA KV cache (`kv_cache_dtype="fp8_ds_mla"`).
-
-Each token is stored as a 528-byte row
-`[K e4m3 (256) | V e4m3 (256) | 4 fp32 scales]`,
-with one power-of-two scale per 128 values.
-"""
+"""Experimental hybrid K/V writer. FP8 function names retained for the vLLM ABI."""
 
 import math
 
@@ -13,7 +8,7 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
-FP8_ROW_BYTES = 528
+FP8_ROW_BYTES = 288  # internal API name retained, physical storage E2M1 + E4M3
 _HEAD_SIZE = 256
 _GROUP = 128
 
@@ -42,28 +37,25 @@ def _write_fp8_rows_kernel(
         + (slot // block_size) * block_stride
         + (slot % block_size) * ROW_BYTES
     )
-    scales = (row + 2 * HEAD_SIZE).to(tl.pointer_type(tl.float32))
-    cols = tl.arange(0, GROUP)
-    for part in tl.static_range(2):
-        if part == 0:
-            src = key_ptr + token * key_stride
-        else:
-            src = value_ptr + token * value_stride
-        for group in tl.static_range(HEAD_SIZE // GROUP):
-            x = tl.load(src + group * GROUP + cols).to(tl.float32)
-            amax = tl.maximum(tl.max(tl.abs(x), axis=0), amax_floor.to(tl.float32))
-            scale = amax / 448.0
-            tl.static_assert(scale.dtype == tl.float32)
-            scale = ((scale.to(tl.uint32, bitcast=True) + 0x7FFFFF) & 0x7F800000).to(
-                tl.float32, bitcast=True
-            )
-            quant_scale = tl.where(scale == 0.0, 0.0, 1.0 / scale)
-            quant = tl.clamp(x * quant_scale, -448.0, 448.0).to(tl.float8e4nv)
-            tl.store(
-                row + part * HEAD_SIZE + group * GROUP + cols,
-                quant.to(tl.uint8, bitcast=True),
-            )
-            tl.store(scales + part * (HEAD_SIZE // GROUP) + group, scale)
+    # 32 programs per token. Payload first, then 32 positive FP8 scales.
+    group = tl.program_id(1)
+    pos = (group % 16) * 16 + tl.arange(0, 16)
+    if group < 16:
+        x = tl.load(key_ptr + token * key_stride + pos).to(tl.float32)
+    else:
+        x = tl.load(value_ptr + token * value_stride + pos).to(tl.float32)
+    peak = tl.max(tl.abs(x), axis=0)
+    scale = tl.clamp(peak / 6.0, 0.001953125, 448.0).to(tl.float8e4nv)
+    tl.store(row + 256 + group, scale.to(tl.uint8, bitcast=True))
+    a = tl.abs(x) / scale.to(tl.float32)
+    # E2M1 round to nearest, ties to even.
+    mag = ((a > 0.25).to(tl.int32) + (a >= 0.75).to(tl.int32)
+           + (a > 1.25).to(tl.int32) + (a >= 1.75).to(tl.int32)
+           + (a > 2.5).to(tl.int32) + (a >= 3.5).to(tl.int32)
+           + (a > 5.0).to(tl.int32))
+    code = mag | tl.where(x < 0, 8, 0)
+    lo, hi = tl.split(tl.reshape(code, (8, 2)))
+    tl.store(row + group * 8 + tl.arange(0, 8), (lo | (hi << 4)).to(tl.uint8))
 
 
 def write_fp8_rows(
@@ -74,7 +66,7 @@ def write_fp8_rows(
     *,
     scale_floor: float = 0.0,
 ) -> None:
-    """Quantize `key` and `value` ([tokens, 256], 16-bit) into 528-byte rows."""
+    """Quantize `key` and `value` ([tokens, 256], 16-bit) into 288-byte rows."""
     if not torch.compiler.is_compiling():
         assert math.isfinite(scale_floor) and scale_floor >= 0.0, (
             f"Expected finite non-negative scale_floor, got {scale_floor!r}"
@@ -96,7 +88,7 @@ def write_fp8_rows(
     num_tokens = slot_mapping.shape[0]
     if num_tokens == 0:
         return
-    _write_fp8_rows_kernel[(num_tokens,)](
+    _write_fp8_rows_kernel[(num_tokens, 32)](
         key,
         value,
         key.stride(0),
