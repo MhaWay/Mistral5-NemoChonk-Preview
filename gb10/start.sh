@@ -46,7 +46,9 @@ check_old
 name=nano-gb10-$(date +%s)
 tag=nano-hybrid:$(git rev-parse --short=12 HEAD)
 echo "Build $tag"
-DOCKER_BUILDKIT=1 docker build --progress plain --target vllm-openai \
+DOCKER_BUILDKIT=1 docker build --platform linux/arm64 \
+ --build-arg BUILD_BASE_IMAGE=pytorch/manylinuxaarch64-builder:cuda13.2-9f3983c9d680f3cc243dfa0524efcb881be7869e \
+ --progress plain --target vllm-openai \
  -f docker/Dockerfile --build-arg torch_cuda_arch_list=12.1 \
  --build-arg max_jobs=2 --build-arg nvcc_threads=2 -t "$tag" .
 model=mistralai/NemoChonk-Nano-95B-A7B-Preview
