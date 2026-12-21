@@ -7,4 +7,7 @@ RUN --mount=type=cache,target=/root/.cache/pip pip install --extra-index-url htt
 COPY . .
 ARG WHEEL
 RUN --mount=type=cache,target=/root/.cache/pip VLLM_PRECOMPILED_WHEEL_LOCATION="$WHEEL" pip install --no-build-isolation --no-deps -e . && python -c "from importlib.util import find_spec; assert find_spec('vllm._C_stable_libtorch'), 'Missing CUDA extension in ARM64 wheel'"
+RUN set -eu; command -v ninja; compiler="$(find /opt/venv -name nvcc -type f -print -quit)"; \
+    if [ -n "$compiler" ]; then ln -s "$(dirname "$(dirname "$compiler")")" /opt/nano-cuda; else ln -s /usr/local/cuda /opt/nano-cuda; fi
+ENV PATH=/opt/nano-cuda/bin:$PATH
 ENTRYPOINT ["vllm","serve"]
