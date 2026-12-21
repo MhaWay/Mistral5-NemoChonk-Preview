@@ -155,7 +155,7 @@ cid=$(docker run -d --name "$name" "${gpu[@]}" -e HF_HUB_OFFLINE=1 \
  --tokenizer-mode mistral --config-format mistral --load-format mistral \
  --reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice \
  --max-model-len 1048576 --max-num-seqs 16 --mm-encoder-attn-backend TORCH_SDPA \
- --kv-cache-dtype fp8_ds_mla --kv-cache-memory-bytes 11811160064 \
+ --gpu-memory-utilization 0.75 --kv-cache-dtype fp8_ds_mla --kv-cache-memory-bytes 11811160064 \
  --enable-prefix-caching --max-num-batched-tokens 8192 \
  --speculative-config '{"method":"mtp","num_speculative_tokens":1}')
 echo "Waiting up to 30 min for $name"
