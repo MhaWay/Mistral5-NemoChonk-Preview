@@ -113,7 +113,18 @@ echo "Image ready, waiting for HF"
 wait "$dl" || { tail -40 "$root/download.log"; exit 1; }
 gpu=(--gpus all --env-file gb10/profile.env --shm-size=4g)
 docker run --rm "${gpu[@]}" -v "$cache/nano:/model:ro" --entrypoint python "$tag" -c 'from vllm.models.mistral.mistral_large5.nvidia.fp8_scales import _read_tensor_names; names=_read_tensor_names("/model"); assert names, "Empty checkpoint"; print("Local checkpoint headers OK:",len(names),"tensors")'
-docker run --rm "${gpu[@]}" -v "$PWD/gb10:/checks:ro" --entrypoint python "$tag" /checks/check_gpu.py
+gpu_check(){
+  docker run --rm "${gpu[@]}" -v "$PWD/gb10:/checks:ro" --entrypoint python "$tag" /checks/check_gpu.py
+}
+retry_gpu=0
+if gpu_check 2>&1 | tee "$root/gpu-check.log"; then
+  echo "GPU preflight OK"
+elif grep -Fq 'CUDA_ERROR_OUT_OF_MEMORY) from cuDevicePrimaryCtxRetain' "$root/gpu-check.log"; then
+  echo "CUDA context OOM. Retrying once after Qwen stops."
+  retry_gpu=1
+else
+  exit 1
+fi
 check_old
 cid=
 rollback(){
@@ -132,6 +143,12 @@ trap rollback EXIT
 trap 'exit 130' INT TERM
 echo "Stopping $qwen"
 docker stop -t 120 "$old"
+if (( retry_gpu )); then
+  sleep 5
+  free -h || true
+  nvidia-smi || true
+  gpu_check
+fi
 cid=$(docker run -d --name "$name" "${gpu[@]}" -e HF_HUB_OFFLINE=1 \
  -v "$cache/nano:/model:ro" -p 127.0.0.1:8000:8000 "$tag" /model \
  --host 0.0.0.0 --port 8000 --served-model-name "$model" \
