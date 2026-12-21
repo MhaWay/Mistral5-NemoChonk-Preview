@@ -24,6 +24,11 @@ m = sum((z > b if i%2==0 else z >= b).int() for i,b in enumerate([.25,.75,1.25,1
 levels = t.tensor([0,.5,1,1.5,2,3,4,6],device='cuda')
 expected = (levels[m.long()]*a.sign()*sc).reshape(128,512).bfloat16()
 expected[-1].zero_()
+if not t.equal(y,expected):
+    for i,j in (y!=expected).nonzero()[:5].tolist():
+        print("KV mismatch",i,j,"input",x[i,j].item(),"scale ref",sc[i,j//16,0].item(),
+              "scale stored",flat[slots[i],0,256+j//16].view(t.float8_e4m3fn).item(),
+              "actual",y[i,j].item(),"expected",expected[i,j].item())
 t.testing.assert_close(y,expected,rtol=0,atol=0)
 q = t.randn(2,16,256,device='cuda',dtype=t.bfloat16)
 idx = rows.view(1,1,128).repeat(2,1,1)
